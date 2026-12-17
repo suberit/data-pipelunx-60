@@ -16,6 +16,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: scrape-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
@@ -30,9 +34,10 @@ jobs:
           python-version: '3.11'
 
       - name: Install playwright
-        run: |
-          pip install playwright
-          python -m playwright install chromium
+        run: pip install playwright
+
+      - name: Install Playwright Browsers
+        run: python -m playwright install --with-deps chromium
 
       - name: Run scrape
         env:
