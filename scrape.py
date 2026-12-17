@@ -26,6 +26,7 @@ import argparse
 import datetime
 import json
 import os
+import sys
 import time
 from playwright.sync_api import sync_playwright
 
@@ -39,6 +40,33 @@ SCROLL_1H_TIMES = int(os.environ.get("SCROLL_1H_TIMES", "5"))
 # API URL 模式（用于智能等待关键 API 返回）
 API_CHART_ALL = "info/simple/chartAll"
 API_CHIP_DATA = "info/chipData"
+
+
+def _get_playwright_utils():
+    try:
+        from .playwright_utils import create_stealth_context, launch_stealth_browser
+        return launch_stealth_browser, create_stealth_context
+    except ImportError:
+        try:
+            from playwright_utils import create_stealth_context, launch_stealth_browser
+            return launch_stealth_browser, create_stealth_context
+        except ImportError:
+            def _launch(pw, headless=True, proxy=None):
+                kw = {"headless": headless, "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox"]}
+                if proxy:
+                    kw["proxy"] = proxy
+                return pw.chromium.launch(**kw)
+
+            def _ctx(browser, viewport=None, user_agent=None, locale="zh-CN"):
+                ctx = browser.new_context(
+                    viewport=viewport or {"width": 1400, "height": 900},
+                    user_agent=user_agent or "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    locale=locale,
+                )
+                ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+                return ctx
+
+            return _launch, _ctx
 
 
 def wait_network_idle(page, timeout=15000):
@@ -55,22 +83,85 @@ def get_api_count(all_api_data, url_pattern):
     return sum(len(all_api_data[u]) for u in all_api_data if url_pattern in u)
 
 
-def wait_for_new_response(page, all_api_data, url_pattern, before_count, timeout=15):
+def wait_for_new_response(page, resp_list_or_dict, before_count, timeout=15, url_pattern=None):
     """等待特定 API 出现新响应（通过响应计数）
 
-    networkidle 可能提前结束（500ms 无请求），但 API 可能还没返回。
-    此函数确保关键 API 的新响应已到达，避免数据丢失。
-
     V11 修复：用 page.wait_for_timeout 替代 time.sleep，避免阻塞 Playwright 事件循环
-    （time.sleep 会阻塞事件循环，导致 page.on("response") 回调不触发，all_api_data 不更新）
     """
     start = time.time()
     while time.time() - start < timeout:
-        current_count = get_api_count(all_api_data, url_pattern)
+        if isinstance(resp_list_or_dict, list):
+            current_count = len(resp_list_or_dict)
+        else:
+            current_count = get_api_count(resp_list_or_dict, url_pattern or "")
         if current_count > before_count:
             return True
         page.wait_for_timeout(300)
     return False
+
+
+def _safe_int_ts(val):
+    if val is None or val == "":
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _infer_kline_period(arr):
+    """根据相邻时间戳中位数间隔推断 K 线周期: 'daily' | '1h' | 'unknown'"""
+    if not isinstance(arr, list) or len(arr) < 2:
+        return "unknown"
+    ts_list = []
+    for item in arr[:30]:
+        if not isinstance(item, dict):
+            continue
+        ts = _safe_int_ts(item.get("t"))
+        if ts is None:
+            continue
+        if abs(ts) < 10**12:
+            ts *= 1000
+        ts_list.append(ts)
+    if len(ts_list) < 2:
+        return "unknown"
+    ts_list.sort()
+    diffs = [ts_list[i + 1] - ts_list[i] for i in range(len(ts_list) - 1)]
+    pos_diffs = sorted(d for d in diffs if d > 0)
+    if not pos_diffs:
+        return "unknown"
+    mid = pos_diffs[len(pos_diffs) // 2]
+    if mid >= 12 * 3600 * 1000:
+        return "daily"
+    if mid > 0:
+        return "1h"
+    return "unknown"
+
+
+def _safe_parse_chart_list(body):
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return []
+    if isinstance(parsed, dict) and parsed.get("code") == 200 and isinstance(parsed.get("data"), list):
+        return parsed["data"]
+    return []
+
+
+def _dedup_and_sort_kline(records):
+    seen_t = set()
+    unique = []
+    for item in (records or []):
+        if not isinstance(item, dict):
+            continue
+        ts = _safe_int_ts(item.get("t"))
+        if ts is None:
+            continue
+        if ts not in seen_t:
+            seen_t.add(ts)
+            unique.append(item)
+    unique.sort(key=lambda x: _safe_int_ts(x.get("t")) or 0)
+    return unique
 
 
 def scrape_one(page, goods_id, item_name=None):
@@ -92,18 +183,26 @@ def scrape_one(page, goods_id, item_name=None):
     }
 
     all_api_data = {}
+    chart_responses = []
+    chip_responses = []
 
     def handle_response(response):
         url = response.url
         if "csqaq.com/proxies/api" not in url:
             return
         try:
+            if response.status != 200:
+                return
             body = response.text()
             if not body or len(body) > 2000000:
                 return
             if url not in all_api_data:
                 all_api_data[url] = []
             all_api_data[url].append({"status": response.status, "body": body})
+            if API_CHART_ALL in url:
+                chart_responses.append(body)
+            if API_CHIP_DATA in url:
+                chip_responses.append(body)
         except Exception:
             pass
 
@@ -111,10 +210,7 @@ def scrape_one(page, goods_id, item_name=None):
 
     all_chart_daily = []
     all_chart_1h = []
-    chip_full_data = None
-
-    chart_url = "https://csqaq.com/proxies/api/v1/info/simple/chartAll"
-    chip_url = "https://csqaq.com/proxies/api/v1/info/chipData"
+    deadline = time.monotonic() + max(10, SINGLE_ITEM_TIMEOUT)
 
     try:
         # 1. 访问详情页 + 等待网络空闲
@@ -184,6 +280,7 @@ def scrape_one(page, goods_id, item_name=None):
 
         # 5. 切换日线 + 等待网络空闲
         print(f"  [5] 切换日线（等待网络空闲）...", flush=True)
+        before_daily_count = len(chart_responses)
         page.evaluate("""() => {
             const els = document.querySelectorAll('span, div, a, button');
             for (const el of els) {
@@ -192,14 +289,15 @@ def scrape_one(page, goods_id, item_name=None):
             return false;
         }""")
         wait_network_idle(page)
+        wait_for_new_response(page, chart_responses, before_daily_count, timeout=5)
 
-        if chart_url in all_api_data and all_api_data[chart_url]:
-            parsed = json.loads(all_api_data[chart_url][-1]["body"])
-            if parsed.get("code") == 200:
-                arr = parsed.get("data", [])
-                if isinstance(arr, list):
-                    all_chart_daily.extend(arr)
-                    print(f"      初始日线: {len(arr)} 条", flush=True)
+        daily_candidates = chart_responses[before_daily_count:] if len(chart_responses) > before_daily_count else chart_responses[-1:]
+        for body in reversed(daily_candidates):
+            arr = _safe_parse_chart_list(body)
+            if arr and _infer_kline_period(arr) in ("daily", "unknown"):
+                all_chart_daily.extend(arr)
+                print(f"      初始日线: {len(arr)} 条", flush=True)
+                break
 
         # 6. 翻页（每次等待网络空闲 + API 新响应）
         print(f"  [6] 翻页（等待网络空闲 + chartAll API 新响应）...", flush=True)
@@ -215,8 +313,11 @@ def scrape_one(page, goods_id, item_name=None):
             no_new_count = 0
 
             for i in range(CHART_SCROLL_TIMES):
+                if time.monotonic() > deadline:
+                    print(f"      [超时] 达到单品时间上限，停止日线翻页", flush=True)
+                    break
                 before_total = len(all_chart_daily)
-                before_resp_count = len(all_api_data.get(chart_url, [])) if chart_url else 0
+                before_resp_count = len(chart_responses)
 
                 page.mouse.move(canvas_info["x"] + canvas_info["width"] / 2, center_y)
                 for _ in range(5):
@@ -225,18 +326,16 @@ def scrape_one(page, goods_id, item_name=None):
 
                 # 等待网络空闲 + chartAll API 新响应 + 2000ms 稳定等待（E 策略）
                 wait_network_idle(page, timeout=8000)
-                wait_for_new_response(page, all_api_data, API_CHART_ALL, before_resp_count, timeout=8)
+                wait_for_new_response(page, chart_responses, before_resp_count, timeout=8)
                 page.wait_for_timeout(2000)
 
-                current_resp_count = len(all_api_data.get(chart_url, []))
+                current_resp_count = len(chart_responses)
                 if current_resp_count > before_resp_count:
                     for idx in range(before_resp_count, current_resp_count):
-                        parsed = json.loads(all_api_data[chart_url][idx]["body"])
-                        if parsed.get("code") == 200:
-                            arr = parsed.get("data", [])
-                            if isinstance(arr, list) and len(arr) > 0:
-                                all_chart_daily.extend(arr)
-                                print(f"      翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_daily)} 条", flush=True)
+                        arr = _safe_parse_chart_list(chart_responses[idx])
+                        if arr:
+                            all_chart_daily.extend(arr)
+                            print(f"      翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_daily)} 条", flush=True)
 
                 if len(all_chart_daily) == before_total:
                     no_new_count += 1
@@ -247,22 +346,13 @@ def scrape_one(page, goods_id, item_name=None):
                     no_new_count = 0
 
         # 去重日线
-        seen_t = set()
-        unique_daily = []
-        for item in all_chart_daily:
-            t = item.get("t")
-            if t and t not in seen_t:
-                seen_t.add(t)
-                unique_daily.append(item)
-        all_chart_daily = unique_daily
-        all_chart_daily.sort(key=lambda x: int(x.get("t", 0)))
+        all_chart_daily = _dedup_and_sort_kline(all_chart_daily)
         item_result["chart_daily"] = all_chart_daily
         print(f"      ✓ 日线总计: {len(all_chart_daily)} 条", flush=True)
 
         # 7. 切换 1 小时（V11：V10 为主 + V9 补救）
-        # V10：翻页后等待 3s + 重新激活日线 + 切换 1h（成功时 1h=346）
-        # V9 补救：V10 失败时重新加载页面，先 1h（1h=150）
         print(f"  [7] 切换 1 小时（V11：V10 为主 + V9 补救）...", flush=True)
+        h1_switched = False
 
         # V10 方式：等待 3s 让页面状态稳定
         page.wait_for_timeout(3000)
@@ -274,10 +364,11 @@ def scrape_one(page, goods_id, item_name=None):
             }
             return false;
         }""")
-        page.wait_for_timeout(1000)
+        wait_network_idle(page, timeout=8000)
+        page.wait_for_timeout(500)
 
         # 切换 1h
-        before_chart_count = get_api_count(all_api_data, API_CHART_ALL)
+        before_chart_count = len(chart_responses)
         page.evaluate("""() => {
             const targets = ['1小时', '1H', '1h'];
             const els = document.querySelectorAll('span, div, a, button, li');
@@ -291,29 +382,19 @@ def scrape_one(page, goods_id, item_name=None):
 
         # 轮询等待 chartAll API 新响应（V10：5s 超时，成功通常 0.5s）
         v10_start = time.time()
-        v10_success = False
-        while time.time() - v10_start < 5:
-            current_count = get_api_count(all_api_data, API_CHART_ALL)
-            if current_count > before_chart_count:
-                v10_success = True
-                break
-            page.wait_for_timeout(500)
+        v10_success = wait_for_new_response(page, chart_responses, before_chart_count, timeout=5)
 
         if v10_success:
-            # 等待数据完整
             page.wait_for_timeout(2000)
-            if chart_url in all_api_data and all_api_data[chart_url]:
-                latest_idx = len(all_api_data[chart_url]) - 1
-                try:
-                    parsed = json.loads(all_api_data[chart_url][latest_idx]["body"])
-                    if parsed.get("code") == 200:
-                        arr = parsed.get("data", [])
-                        if isinstance(arr, list):
-                            all_chart_1h.extend(arr)
-                            print(f"      ✓ V10 成功 ({time.time()-v10_start:.1f}s): 1 小时 {len(arr)} 条", flush=True)
-                except Exception as e:
-                    print(f"      V10 解析失败: {e}", flush=True)
-        else:
+            for body in reversed(chart_responses[before_chart_count:]):
+                arr = _safe_parse_chart_list(body)
+                if arr and _infer_kline_period(arr) != "daily":
+                    all_chart_1h.extend(arr)
+                    h1_switched = True
+                    print(f"      ✓ V10 成功 ({time.time()-v10_start:.1f}s): 1 小时 {len(arr)} 条", flush=True)
+                    break
+
+        if not h1_switched and time.monotonic() <= deadline:
             # V9 补救：重新加载页面，先 1h（不翻页）
             print(f"      V10 失败 ({time.time()-v10_start:.1f}s)，启用 V9 补救...", flush=True)
             try:
@@ -359,7 +440,7 @@ def scrape_one(page, goods_id, item_name=None):
             wait_network_idle(page)
 
             # 切换 1h
-            before_chart_count = get_api_count(all_api_data, API_CHART_ALL)
+            before_chart_count = len(chart_responses)
             page.evaluate("""() => {
                 const targets = ['1小时', '1H', '1h'];
                 const els = document.querySelectorAll('span, div, a, button, li');
@@ -371,87 +452,70 @@ def scrape_one(page, goods_id, item_name=None):
                 return false;
             }""")
 
-            # 轮询等待 chartAll API 新响应（V9：20s 超时）
-            if not wait_for_new_response(page, all_api_data, API_CHART_ALL, before_chart_count, timeout=20):
+            if not wait_for_new_response(page, chart_responses, before_chart_count, timeout=20):
                 print(f"      V9 补救也失败", flush=True)
             else:
                 page.wait_for_timeout(2000)
-                if chart_url in all_api_data and all_api_data[chart_url]:
-                    latest_idx = len(all_api_data[chart_url]) - 1
-                    try:
-                        parsed = json.loads(all_api_data[chart_url][latest_idx]["body"])
-                        if parsed.get("code") == 200:
-                            arr = parsed.get("data", [])
-                            if isinstance(arr, list):
-                                all_chart_1h.extend(arr)
-                                print(f"      ✓ V9 补救成功: 1 小时 {len(arr)} 条", flush=True)
-                    except Exception as e:
-                        print(f"      V9 解析失败: {e}", flush=True)
+                for body in reversed(chart_responses[before_chart_count:]):
+                    arr = _safe_parse_chart_list(body)
+                    if arr and _infer_kline_period(arr) != "daily":
+                        all_chart_1h.extend(arr)
+                        h1_switched = True
+                        print(f"      ✓ V9 补救成功: 1 小时 {len(arr)} 条", flush=True)
+                        break
 
         # 7.5. 1h 翻页（G 策略：500ms wheel + networkidle + API计数 + 2000ms）
-        print(f"  [7.5] 1h 翻页（{SCROLL_1H_TIMES} 次，G 策略 500ms）...", flush=True)
-        # 重新获取 canvas（V9 补救可能重新加载了页面）
-        canvas_info = page.evaluate("""() => {
-            const canvas = document.querySelector('canvas');
-            if (!canvas) return null;
-            const rect = canvas.getBoundingClientRect();
-            return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
-        }""")
+        if h1_switched:
+            print(f"  [7.5] 1h 翻页（{SCROLL_1H_TIMES} 次，G 策略 500ms）...", flush=True)
+            canvas_info = page.evaluate("""() => {
+                const canvas = document.querySelector('canvas');
+                if (!canvas) return null;
+                const rect = canvas.getBoundingClientRect();
+                return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
+            }""")
 
-        if canvas_info:
-            center_y = canvas_info["y"] + canvas_info["height"] / 2
-            no_new_count = 0
+            if canvas_info:
+                center_y = canvas_info["y"] + canvas_info["height"] / 2
+                no_new_count = 0
 
-            for i in range(SCROLL_1H_TIMES):
-                before_total = len(all_chart_1h)
-                before_resp_count = len(all_api_data.get(chart_url, []))
-
-                # G 策略：500ms × 5 wheel
-                page.mouse.move(canvas_info["x"] + canvas_info["width"] / 2, center_y)
-                for _ in range(5):
-                    page.mouse.wheel(-1500, 0)
-                    page.wait_for_timeout(500)
-
-                wait_network_idle(page, timeout=8000)
-                wait_for_new_response(page, all_api_data, API_CHART_ALL, before_resp_count, timeout=8)
-                page.wait_for_timeout(2000)
-
-                # 解析新响应
-                current_resp_count = len(all_api_data.get(chart_url, []))
-                if current_resp_count > before_resp_count:
-                    for idx in range(before_resp_count, current_resp_count):
-                        try:
-                            parsed = json.loads(all_api_data[chart_url][idx]["body"])
-                            if parsed.get("code") == 200:
-                                arr = parsed.get("data", [])
-                                if isinstance(arr, list) and len(arr) > 0:
-                                    all_chart_1h.extend(arr)
-                                    print(f"      1h 翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_1h)} 条", flush=True)
-                        except Exception:
-                            pass
-
-                if len(all_chart_1h) == before_total:
-                    no_new_count += 1
-                    if no_new_count >= 3:
-                        print(f"      连续 3 次无新数据，停止 1h 翻页", flush=True)
+                for i in range(SCROLL_1H_TIMES):
+                    if time.monotonic() > deadline:
+                        print(f"      [超时] 达到单品时间上限，停止 1h 翻页", flush=True)
                         break
-                else:
-                    no_new_count = 0
+                    before_total = len(all_chart_1h)
+                    before_resp_count = len(chart_responses)
 
-            # 去重 1h
-            seen_t = set()
-            unique_1h = []
-            for item in all_chart_1h:
-                t = item.get("t")
-                if t and t not in seen_t:
-                    seen_t.add(t)
-                    unique_1h.append(item)
-            all_chart_1h = unique_1h
-            all_chart_1h.sort(key=lambda x: int(x.get("t", 0)))
-            print(f"      ✓ 1h 总计: {len(all_chart_1h)} 条", flush=True)
+                    page.mouse.move(canvas_info["x"] + canvas_info["width"] / 2, center_y)
+                    for _ in range(5):
+                        page.mouse.wheel(-1500, 0)
+                        page.wait_for_timeout(500)
+
+                    wait_network_idle(page, timeout=8000)
+                    wait_for_new_response(page, chart_responses, before_resp_count, timeout=8)
+                    page.wait_for_timeout(2000)
+
+                    current_resp_count = len(chart_responses)
+                    if current_resp_count > before_resp_count:
+                        for idx in range(before_resp_count, current_resp_count):
+                            arr = _safe_parse_chart_list(chart_responses[idx])
+                            if arr and _infer_kline_period(arr) != "daily":
+                                all_chart_1h.extend(arr)
+                                print(f"      1h 翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_1h)} 条", flush=True)
+
+                    if len(all_chart_1h) == before_total:
+                        no_new_count += 1
+                        if no_new_count >= 3:
+                            print(f"      连续 3 次无新数据，停止 1h 翻页", flush=True)
+                            break
+                    else:
+                        no_new_count = 0
+            else:
+                print(f"      [警告] 未找到 canvas，跳过 1h 翻页", flush=True)
         else:
-            print(f"      [警告] 未找到 canvas，跳过 1h 翻页", flush=True)
+            print(f"  [7.5] 未能切换到 1h，跳过 1h 翻页", flush=True)
 
+        all_chart_1h = _dedup_and_sort_kline(all_chart_1h)
+        print(f"      ✓ 1h 总计: {len(all_chart_1h)} 条", flush=True)
         item_result["chart_1h"] = all_chart_1h
 
         # 8. 筹码分布（V5：优先点击 BUTTON + 不二次点击 + 40 秒超时）
@@ -492,20 +556,20 @@ def scrape_one(page, goods_id, item_name=None):
             # 用 page.wait_for_timeout() 等待（不阻塞事件循环）
             chip_found = False
             chip_start = time.time()
-            while time.time() - chip_start < 40:
-                for url in all_api_data:
-                    if API_CHIP_DATA in url and all_api_data[url]:
-                        last_resp = all_api_data[url][-1]
-                        try:
-                            parsed = json.loads(last_resp["body"])
-                            if parsed.get("code") == 200 and parsed.get("data"):
-                                chip_full_data = parsed["data"]
-                                item_result["chip_data"] = chip_full_data
-                                print(f"      ✓ 筹码分布: {len(chip_full_data.get('date', []))} 天", flush=True)
-                                chip_found = True
-                                break
-                        except Exception:
-                            pass
+            while time.time() - chip_start < 40 and time.monotonic() <= deadline:
+                for body in reversed(chip_responses):
+                    try:
+                        parsed = json.loads(body)
+                        if isinstance(parsed, dict) and parsed.get("code") == 200 and isinstance(parsed.get("data"), dict):
+                            chip_full_data = parsed["data"]
+                            item_result["chip_data"] = chip_full_data
+                            date_arr = chip_full_data.get("date")
+                            day_cnt = len(date_arr) if isinstance(date_arr, list) else 0
+                            print(f"      ✓ 筹码分布: {day_cnt} 天", flush=True)
+                            chip_found = True
+                            break
+                    except Exception:
+                        pass
                 if chip_found:
                     break
                 page.wait_for_timeout(500)
@@ -521,14 +585,18 @@ def scrape_one(page, goods_id, item_name=None):
         # 标记成功
         if item_result["detail"]:
             item_result["scrape_ok"] = True
-        else:
+        elif not item_result["scrape_fail"]:
             item_result["scrape_fail"] = "无基本信息"
 
     except Exception as e:
         item_result["scrape_fail"] = f"{type(e).__name__}: {e}"
         print(f"  [ERROR] {type(e).__name__}: {e}", flush=True)
+    finally:
+        try:
+            page.remove_listener("response", handle_response)
+        except Exception:
+            pass
 
-    page.remove_listener("response", handle_response)
     return item_result
 
 
@@ -536,23 +604,36 @@ def scrape_with_retry(page, goods_id, item_name=None, max_retries=None):
     """带重试的抓取（移除 signal.alarm，避免破坏 Playwright 事件循环）"""
     if max_retries is None:
         max_retries = int(os.environ.get("MAX_RETRIES", "1"))
+    last_result = None
+    last_error = "重试失败"
     for attempt in range(max_retries + 1):
         try:
+            if attempt > 0:
+                try:
+                    page.goto("about:blank", timeout=10000)
+                except Exception:
+                    pass
             result = scrape_one(page, goods_id, item_name)
+            last_result = result
 
             if result["scrape_ok"]:
                 return result
 
+            last_error = result.get("scrape_fail") or "抓取未成功"
             if attempt < max_retries:
-                print(f"  [重试] 第 {attempt+1} 次失败，重试中...", flush=True)
+                print(f"  [重试] 第 {attempt+1} 次失败 ({last_error})，重试中...", flush=True)
             else:
-                print(f"  [失败] 重试次数已用完", flush=True)
+                print(f"  [失败] 重试次数已用完 ({last_error})", flush=True)
 
         except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
             if attempt < max_retries:
                 print(f"  [异常重试] {type(e).__name__}，重试中...", flush=True)
             else:
                 print(f"  [失败] 重试次数已用完: {e}", flush=True)
+
+    if last_result is not None:
+        return last_result
 
     return {
         "name": item_name or "",
@@ -562,7 +643,7 @@ def scrape_with_retry(page, goods_id, item_name=None, max_retries=None):
         "chart_1h": [],
         "chip_data": None,
         "scrape_ok": False,
-        "scrape_fail": "重试失败",
+        "scrape_fail": last_error,
     }
 
 
@@ -581,15 +662,23 @@ def main():
     items = []
     if args.items_json:
         try:
-            items = json.loads(args.items_json)
+            parsed_items = json.loads(args.items_json)
         except json.JSONDecodeError as e:
             print(f"[ERROR] items_json 解析失败: {e}", flush=True)
-            return
+            sys.exit(1)
+        if not isinstance(parsed_items, list):
+            print("[ERROR] items_json 必须是 JSON 数组", flush=True)
+            sys.exit(1)
+        items = parsed_items
     elif args.text and args.goods_id:
         items = [{"name": args.text, "goods_id": args.goods_id}]
     else:
         print("[ERROR] 未提供 items_json 或 text+goods_id", flush=True)
-        return
+        sys.exit(1)
+
+    if not items:
+        print("[ERROR] 饰品列表为空，未执行抓取", flush=True)
+        sys.exit(1)
 
     print(f"  饰品数量: {len(items)}", flush=True)
     print(f"  日线翻页: {CHART_SCROLL_TIMES} 次 (E 策略 300ms)", flush=True)
@@ -597,32 +686,39 @@ def main():
 
     results = []
     start_time = datetime.datetime.now()
+    fatal_crash = False
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-            )
-            context = browser.new_context(
-                viewport={"width": 1400, "height": 900},
-                user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                locale="zh-CN",
-            )
-            context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-            )
+            launch_stealth_browser, create_stealth_context = _get_playwright_utils()
+            browser = launch_stealth_browser(p, headless=True)
+            context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
             page = context.new_page()
             page.set_default_timeout(30000)
 
             for idx, item in enumerate(items):
+                safe_gid = str(item.get("goods_id") or "") if isinstance(item, dict) else ""
+                safe_name = (item.get("name") or "") if isinstance(item, dict) else ""
                 print(f"\n{'#'*60}", flush=True)
-                print(f"  进度: {idx+1}/{len(items)} - {item.get('name', 'N/A')}", flush=True)
+                print(f"  进度: {idx+1}/{len(items)} - {safe_name or 'N/A'}", flush=True)
                 print(f"{'#'*60}", flush=True)
 
+                if not safe_gid:
+                    result = {
+                        "name": safe_name,
+                        "goods_id": "",
+                        "detail": None,
+                        "chart_daily": [],
+                        "chart_1h": [],
+                        "chip_data": None,
+                        "scrape_ok": False,
+                        "scrape_fail": "缺少 goods_id",
+                    }
+                    results.append(result)
+                    continue
+
                 try:
-                    result = scrape_with_retry(page, item["goods_id"], item.get("name"))
+                    result = scrape_with_retry(page, safe_gid, safe_name or None)
 
                     # 检测页面是否仍然响应（防止 JS 卡死后继续操作）
                     try:
@@ -647,8 +743,8 @@ def main():
                     page = context.new_page()
                     page.set_default_timeout(30000)
                     result = {
-                        "name": item.get("name", ""),
-                        "goods_id": str(item["goods_id"]),
+                        "name": safe_name,
+                        "goods_id": safe_gid,
                         "detail": None,
                         "chart_daily": [],
                         "chart_1h": [],
@@ -659,16 +755,19 @@ def main():
 
                 results.append(result)
 
-                name = result["name"] or "N/A"
-                daily_n = len(result["chart_daily"])
-                h1_n = len(result["chart_1h"])
-                chip_n = len(result["chip_data"].get("date", [])) if result["chip_data"] else 0
-                ok = "✓" if result["scrape_ok"] else "✗"
+                name = result.get("name") or "N/A"
+                daily_n = len(result.get("chart_daily") or [])
+                h1_n = len(result.get("chart_1h") or [])
+                chip_obj = result.get("chip_data")
+                chip_date = chip_obj.get("date") if isinstance(chip_obj, dict) else None
+                chip_n = len(chip_date) if isinstance(chip_date, list) else 0
+                ok = "✓" if result.get("scrape_ok") else "✗"
                 print(f"  → {ok} {name}: 日线{daily_n} 1h{h1_n} 筹码{chip_n}", flush=True)
 
             browser.close()
 
     except Exception as e:
+        fatal_crash = True
         print(f"\n[FATAL] {type(e).__name__}: {e}", flush=True)
 
     end_time = datetime.datetime.now()
@@ -679,12 +778,16 @@ def main():
         json.dump(results, f, ensure_ascii=False)
 
     # 汇总
-    success_count = sum(1 for r in results if r["scrape_ok"])
+    success_count = sum(1 for r in results if r.get("scrape_ok"))
     print(f"\n{'='*60}", flush=True)
     print(f"  汇总: {success_count}/{len(items)} 成功, 耗时 {duration:.0f}s", flush=True)
     for r in results:
-        ok = "✓" if r["scrape_ok"] else "✗"
-        print(f"    [{r['goods_id']}] {ok} {r['name']}", flush=True)
+        ok = "✓" if r.get("scrape_ok") else "✗"
+        print(f"    [{r.get('goods_id', '')}] {ok} {r.get('name', '')}", flush=True)
+
+    if fatal_crash or success_count != len(items):
+        print(f"[ERROR] 抓取未完全成功: {success_count}/{len(items)}；任务返回失败", flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
