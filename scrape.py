@@ -208,7 +208,7 @@ def _resolve_initial_daily_start_idx(
     """确定初始日线采集的起始响应下标：
     - 若第 4 步确实切换了平台，则只从切平台前游标起收集，严防混入切换前的旧平台数据；
       同时收集切平台后到切日线结束的全部响应，避免自动预加载第 2 页把最新第 1 页挤掉。
-    - 若页面原本已是目标平台（未发生平台切换），则从点击 K 线图前游标起收集全部日线响应。
+    - 若页面原本已是目标平台（未发生平台切换），则从 0 起收集全部日线响应（覆盖首屏预加载）。
     """
     if total_count <= 0:
         return 0
@@ -216,11 +216,7 @@ def _resolve_initial_daily_start_idx(
         if total_count > before_platform_count:
             return before_platform_count
         return max(0, total_count - 1)
-    if total_count > before_kline_count:
-        return before_kline_count
-    if total_count > before_daily_count:
-        return before_daily_count
-    return max(0, total_count - 1)
+    return 0
 
 
 def _collect_kline_responses(responses, start_idx, expected_period="daily"):
@@ -845,20 +841,32 @@ def main():
         with sync_playwright() as p:
             launch_stealth_browser, create_stealth_context = _get_playwright_utils()
             browser = launch_stealth_browser(p, headless=True)
-            context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
-            page_holder = [context.new_page()]
-            page_holder[0].set_default_timeout(30000)
+            ctx_holder = [None]
+            page_holder = [None]
 
-            def _reset_page(old_page):
-                print("  [恢复] 重建干净的 Playwright page...", flush=True)
-                try:
-                    old_page.close()
-                except Exception:
-                    pass
-                new_p = context.new_page()
+            def _reset_context_and_page(old_page=None, reason=""):
+                if reason:
+                    print(f"  [恢复] {reason}", flush=True)
+                if old_page is not None:
+                    try:
+                        old_page.close()
+                    except Exception:
+                        pass
+                if ctx_holder[0] is not None:
+                    try:
+                        ctx_holder[0].close()
+                    except Exception:
+                        pass
+                    ctx_holder[0] = None
+                new_ctx = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
+                new_p = new_ctx.new_page()
                 new_p.set_default_timeout(30000)
+                ctx_holder[0] = new_ctx
                 page_holder[0] = new_p
                 return new_p
+
+            def _reset_page(old_page):
+                return _reset_context_and_page(old_page, reason="重建干净的 Playwright context/page...")
 
             for idx, item in enumerate(items):
                 safe_gid = str(item.get("goods_id") or "") if isinstance(item, dict) else ""
@@ -882,6 +890,9 @@ def main():
                     results.append(result)
                     continue
 
+                # 每个饰品使用独立干净的 BrowserContext，杜绝跨饰品 localStorage/平台记忆/图表平移状态污染
+                _reset_context_and_page(page_holder[0])
+
                 try:
                     result = scrape_with_retry(
                         page_holder[0],
@@ -890,15 +901,8 @@ def main():
                         on_page_reset=_reset_page,
                     )
 
-                    # 检测页面是否仍然响应（防止 JS 卡死后继续操作）
-                    try:
-                        page_holder[0].wait_for_function("() => true", timeout=5000)
-                    except Exception:
-                        print("  [页面无响应] 重新创建 page...", flush=True)
-                        _reset_page(page_holder[0])
-
                 except Exception as e:
-                    # Playwright 事件循环损坏，重新创建 page
+                    # Playwright 事件循环损坏，重新创建 context/page
                     print(f"  [FATAL] {type(e).__name__}: {e}", flush=True)
                     _reset_page(page_holder[0])
                     result = {
@@ -924,6 +928,11 @@ def main():
                 ok = "✓" if result.get("scrape_ok") else "✗"
                 print(f"  → {ok} {name}: 日线{daily_n} 1h{h1_n} 筹码{chip_n}", flush=True)
 
+            if ctx_holder[0] is not None:
+                try:
+                    ctx_holder[0].close()
+                except Exception:
+                    pass
             browser.close()
 
     except Exception as e:
