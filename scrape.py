@@ -40,6 +40,40 @@ SCROLL_1H_TIMES = int(os.environ.get("SCROLL_1H_TIMES", "5"))
 # API URL 模式（用于智能等待关键 API 返回）
 API_CHART_ALL = "info/simple/chartAll"
 API_CHIP_DATA = "info/chipData"
+RETRY_BACKOFF_SECONDS = (3, 8, 15)
+
+
+def _classify_error(err_text):
+    """将异常或失败描述归类为标准化 error_type"""
+    low = str(err_text or "").lower()
+    if not low:
+        return "unknown"
+    if "not_found" in low or "404" in low or "不存在" in low:
+        return "not_found"
+    if "interrupted by another navigation" in low or "navigation" in low:
+        return "navigation"
+    if "timeout" in low or "err_timed_out" in low or "超时" in low:
+        return "timeout"
+    if "err_connection" in low or "err_network" in low or "net::" in low:
+        return "network"
+    if "无基本信息" in low:
+        return "no_detail"
+    return "unknown"
+
+
+def _should_exit_with_error(fatal_crash, success_count, total_count, strict_exit=False):
+    """决定脚本是否返回非零退出码：
+    - 全局崩溃或整批全败（0/K）→ 返回 True（exit 1）
+    - 部分成功（0 < ok < K）→ 默认返回 False（exit 0），避免单个超时触发整仓报红发邮件
+    - strict_exit=True 时要求全部成功
+    """
+    if fatal_crash:
+        return True
+    if total_count > 0 and success_count == 0:
+        return True
+    if strict_exit and success_count != total_count:
+        return True
+    return False
 
 
 def _get_playwright_utils():
@@ -180,17 +214,22 @@ def scrape_one(page, goods_id, item_name=None):
         "chip_data": None,
         "scrape_ok": False,
         "scrape_fail": "",
+        "error_type": "",
     }
 
     all_api_data = {}
     chart_responses = []
     chip_responses = []
+    info_good_status = {"not_found": False}
 
     def handle_response(response):
         url = response.url
         if "csqaq.com/proxies/api" not in url:
             return
         try:
+            if "info/good" in url and response.status == 404:
+                info_good_status["not_found"] = True
+                return
             if response.status != 200:
                 return
             body = response.text()
@@ -213,14 +252,23 @@ def scrape_one(page, goods_id, item_name=None):
     deadline = time.monotonic() + max(10, SINGLE_ITEM_TIMEOUT)
 
     try:
-        # 1. 访问详情页 + 等待网络空闲
-        print(f"  [1] 访问详情页（等待网络空闲）...", flush=True)
+        # 1. 访问详情页（单次 domcontentloaded 导航 + 等待 info/good API 响应，避免 networkidle 超时二次 goto 冲突）
+        print(f"  [1] 访问详情页（domcontentloaded + 等待核心 API）...", flush=True)
+        goto_err = None
         try:
-            page.goto(detail_url, wait_until="networkidle", timeout=30000)
-        except Exception:
-            # networkidle 超时，回退到 domcontentloaded + 短等待
-            page.goto(detail_url, wait_until="domcontentloaded", timeout=30000)
-            wait_network_idle(page)
+            page.goto(detail_url, wait_until="domcontentloaded", timeout=45000)
+        except Exception as exc:
+            goto_err = exc
+            print(f"      [WARN] page.goto 异常: {type(exc).__name__}: {exc}", flush=True)
+
+        if get_api_count(all_api_data, "info/good") == 0 and not info_good_status["not_found"]:
+            if goto_err is None:
+                wait_for_new_response(page, all_api_data, 0, timeout=12, url_pattern="info/good")
+                wait_network_idle(page, timeout=6000)
+            else:
+                raise goto_err
+        else:
+            wait_network_idle(page, timeout=5000)
 
         # 2. 提取基本信息（从已捕获的 API 响应中）
         print(f"  [2] 提取基本信息...", flush=True)
@@ -229,15 +277,31 @@ def scrape_one(page, goods_id, item_name=None):
                 last_resp = responses[-1]
                 try:
                     parsed = json.loads(last_resp["body"])
-                    if parsed.get("code") == 200 and parsed.get("data"):
-                        item_result["detail"] = parsed["data"]
-                        info_data = parsed["data"].get("goods_info", parsed["data"])
-                        if not item_name and info_data.get("name"):
+                    code = parsed.get("code")
+                    data_obj = parsed.get("data")
+                    if code == 200 and data_obj:
+                        item_result["detail"] = data_obj
+                        info_data = data_obj.get("goods_info", data_obj) if isinstance(data_obj, dict) else {}
+                        if not item_name and isinstance(info_data, dict) and info_data.get("name"):
                             item_result["name"] = info_data["name"]
-                        print(f"      ✓ {info_data.get('name', 'N/A')}", flush=True)
+                        print(f"      ✓ {info_data.get('name', 'N/A') if isinstance(info_data, dict) else 'OK'}", flush=True)
                         break
+                    elif code in (400, 404) or (code == 200 and not data_obj):
+                        info_good_status["not_found"] = True
                 except Exception as e:
                     print(f"      解析失败: {e}", flush=True)
+
+        # 基本信息未获取到时快速失败，避免在无效/404页面空耗 100s+
+        if not item_result["detail"]:
+            if info_good_status["not_found"]:
+                item_result["scrape_fail"] = "饰品不存在或无数据"
+                item_result["error_type"] = "not_found"
+                print("      [跳过] info/good 返回空或 404，判定为不存在饰品", flush=True)
+            else:
+                item_result["scrape_fail"] = "无基本信息"
+                item_result["error_type"] = "no_detail"
+                print("      [快速失败] 未捕获到 info/good 基本信息，跳过图表步骤", flush=True)
+            return item_result
 
         # 3. 点击 K 线图 + 等待网络空闲
         print(f"  [3] 点击 K 线图（等待网络空闲）...", flush=True)
@@ -585,11 +649,14 @@ def scrape_one(page, goods_id, item_name=None):
         # 标记成功
         if item_result["detail"]:
             item_result["scrape_ok"] = True
+            item_result["error_type"] = ""
         elif not item_result["scrape_fail"]:
             item_result["scrape_fail"] = "无基本信息"
+            item_result["error_type"] = "no_detail"
 
     except Exception as e:
         item_result["scrape_fail"] = f"{type(e).__name__}: {e}"
+        item_result["error_type"] = _classify_error(item_result["scrape_fail"])
         print(f"  [ERROR] {type(e).__name__}: {e}", flush=True)
     finally:
         try:
@@ -600,39 +667,58 @@ def scrape_one(page, goods_id, item_name=None):
     return item_result
 
 
-def scrape_with_retry(page, goods_id, item_name=None, max_retries=None):
-    """带重试的抓取（移除 signal.alarm，避免破坏 Playwright 事件循环）"""
+def scrape_with_retry(page, goods_id, item_name=None, max_retries=None, on_page_reset=None):
+    """带指数退避重试与 Page 重建隔离的抓取"""
     if max_retries is None:
-        max_retries = int(os.environ.get("MAX_RETRIES", "1"))
+        max_retries = int(os.environ.get("MAX_RETRIES", "2"))
     last_result = None
     last_error = "重试失败"
+    last_error_type = "unknown"
+    cur_page = page
+
     for attempt in range(max_retries + 1):
         try:
             if attempt > 0:
-                try:
-                    page.goto("about:blank", timeout=10000)
-                except Exception:
-                    pass
-            result = scrape_one(page, goods_id, item_name)
+                delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
+                print(f"  [退避等待] {delay}s 后进行第 {attempt} 次重试...", flush=True)
+                time.sleep(delay)
+                if callable(on_page_reset):
+                    cur_page = on_page_reset(cur_page)
+                else:
+                    try:
+                        cur_page.goto("about:blank", timeout=10000)
+                    except Exception:
+                        pass
+
+            result = scrape_one(cur_page, goods_id, item_name)
             last_result = result
 
             if result["scrape_ok"]:
                 return result
 
             last_error = result.get("scrape_fail") or "抓取未成功"
+            last_error_type = result.get("error_type") or _classify_error(last_error)
+
+            if last_error_type == "not_found":
+                print(f"  [跳过重试] 确认为不存在饰品 ({last_error})", flush=True)
+                return result
+
             if attempt < max_retries:
-                print(f"  [重试] 第 {attempt+1} 次失败 ({last_error})，重试中...", flush=True)
+                print(f"  [重试] 第 {attempt+1} 次失败 ({last_error_type}: {last_error})，准备重试...", flush=True)
             else:
-                print(f"  [失败] 重试次数已用完 ({last_error})", flush=True)
+                print(f"  [失败] 重试次数已用完 ({last_error_type}: {last_error})", flush=True)
 
         except Exception as e:
             last_error = f"{type(e).__name__}: {e}"
+            last_error_type = _classify_error(last_error)
             if attempt < max_retries:
-                print(f"  [异常重试] {type(e).__name__}，重试中...", flush=True)
+                print(f"  [异常重试] {type(e).__name__}，准备重试...", flush=True)
             else:
                 print(f"  [失败] 重试次数已用完: {e}", flush=True)
 
     if last_result is not None:
+        if not last_result.get("error_type"):
+            last_result["error_type"] = last_error_type
         return last_result
 
     return {
@@ -644,6 +730,7 @@ def scrape_with_retry(page, goods_id, item_name=None, max_retries=None):
         "chip_data": None,
         "scrape_ok": False,
         "scrape_fail": last_error,
+        "error_type": last_error_type,
     }
 
 
@@ -693,8 +780,19 @@ def main():
             launch_stealth_browser, create_stealth_context = _get_playwright_utils()
             browser = launch_stealth_browser(p, headless=True)
             context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
-            page = context.new_page()
-            page.set_default_timeout(30000)
+            page_holder = [context.new_page()]
+            page_holder[0].set_default_timeout(30000)
+
+            def _reset_page(old_page):
+                print("  [恢复] 重建干净的 Playwright page...", flush=True)
+                try:
+                    old_page.close()
+                except Exception:
+                    pass
+                new_p = context.new_page()
+                new_p.set_default_timeout(30000)
+                page_holder[0] = new_p
+                return new_p
 
             for idx, item in enumerate(items):
                 safe_gid = str(item.get("goods_id") or "") if isinstance(item, dict) else ""
@@ -713,35 +811,30 @@ def main():
                         "chip_data": None,
                         "scrape_ok": False,
                         "scrape_fail": "缺少 goods_id",
+                        "error_type": "not_found",
                     }
                     results.append(result)
                     continue
 
                 try:
-                    result = scrape_with_retry(page, safe_gid, safe_name or None)
+                    result = scrape_with_retry(
+                        page_holder[0],
+                        safe_gid,
+                        safe_name or None,
+                        on_page_reset=_reset_page,
+                    )
 
                     # 检测页面是否仍然响应（防止 JS 卡死后继续操作）
                     try:
-                        page.wait_for_function("() => true", timeout=5000)
+                        page_holder[0].wait_for_function("() => true", timeout=5000)
                     except Exception:
-                        print(f"  [页面无响应] 重新创建 page...", flush=True)
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-                        page = context.new_page()
-                        page.set_default_timeout(30000)
+                        print("  [页面无响应] 重新创建 page...", flush=True)
+                        _reset_page(page_holder[0])
 
                 except Exception as e:
                     # Playwright 事件循环损坏，重新创建 page
                     print(f"  [FATAL] {type(e).__name__}: {e}", flush=True)
-                    print(f"  [恢复] 重新创建 page...", flush=True)
-                    try:
-                        page.close()
-                    except Exception:
-                        pass
-                    page = context.new_page()
-                    page.set_default_timeout(30000)
+                    _reset_page(page_holder[0])
                     result = {
                         "name": safe_name,
                         "goods_id": safe_gid,
@@ -751,6 +844,7 @@ def main():
                         "chip_data": None,
                         "scrape_ok": False,
                         "scrape_fail": f"事件循环损坏: {type(e).__name__}",
+                        "error_type": _classify_error(e),
                     }
 
                 results.append(result)
@@ -783,11 +877,15 @@ def main():
     print(f"  汇总: {success_count}/{len(items)} 成功, 耗时 {duration:.0f}s", flush=True)
     for r in results:
         ok = "✓" if r.get("scrape_ok") else "✗"
-        print(f"    [{r.get('goods_id', '')}] {ok} {r.get('name', '')}", flush=True)
+        suffix = f" ({r.get('error_type') or r.get('scrape_fail')})" if not r.get("scrape_ok") and (r.get("error_type") or r.get("scrape_fail")) else ""
+        print(f"    [{r.get('goods_id', '')}] {ok} {r.get('name', '')}{suffix}", flush=True)
 
-    if fatal_crash or success_count != len(items):
-        print(f"[ERROR] 抓取未完全成功: {success_count}/{len(items)}；任务返回失败", flush=True)
+    strict_exit = os.environ.get("STRICT_EXIT", "").strip().lower() in ("1", "true", "yes")
+    if _should_exit_with_error(fatal_crash, success_count, len(items), strict_exit=strict_exit):
+        print(f"[ERROR] 抓取失败: {success_count}/{len(items)} (fatal_crash={fatal_crash})；任务返回失败", flush=True)
         sys.exit(1)
+    if success_count != len(items):
+        print(f"[WARN] 部分成功: {success_count}/{len(items)}；已输出完整 result.json 供本地入库与失败补采（exit 0）", flush=True)
 
 
 if __name__ == "__main__":
