@@ -198,6 +198,52 @@ def _dedup_and_sort_kline(records):
     return unique
 
 
+def _resolve_initial_daily_start_idx(
+    total_count,
+    before_kline_count,
+    before_platform_count,
+    before_daily_count,
+    platform_switched,
+):
+    """确定初始日线采集的起始响应下标：
+    - 若第 4 步确实切换了平台，则只从切平台前游标起收集，严防混入切换前的旧平台数据；
+      同时收集切平台后到切日线结束的全部响应，避免自动预加载第 2 页把最新第 1 页挤掉。
+    - 若页面原本已是目标平台（未发生平台切换），则从点击 K 线图前游标起收集全部日线响应。
+    """
+    if total_count <= 0:
+        return 0
+    if platform_switched:
+        if total_count > before_platform_count:
+            return before_platform_count
+        return max(0, total_count - 1)
+    if total_count > before_kline_count:
+        return before_kline_count
+    if total_count > before_daily_count:
+        return before_daily_count
+    return max(0, total_count - 1)
+
+
+def _collect_kline_responses(responses, start_idx, expected_period="daily"):
+    """收集 responses[start_idx:] 中所有匹配目标周期的 K 线记录（不提前 break，防止丢弃最新页）。"""
+    collected = []
+    matched_batches = 0
+    safe_start = max(0, int(start_idx or 0))
+    for body in (responses or [])[safe_start:]:
+        arr = _safe_parse_chart_list(body)
+        if not arr:
+            continue
+        period = _infer_kline_period(arr)
+        if expected_period == "daily":
+            if period in ("daily", "unknown"):
+                collected.extend(arr)
+                matched_batches += 1
+        else:
+            if period != "daily":
+                collected.extend(arr)
+                matched_batches += 1
+    return collected, matched_batches
+
+
 def scrape_one(page, goods_id, item_name=None):
     """抓取单个饰品数据（V11：networkidle + V10+V9 补救 + V5 筹码分布）"""
     print(f"\n{'='*60}", flush=True)
@@ -305,6 +351,7 @@ def scrape_one(page, goods_id, item_name=None):
 
         # 3. 点击 K 线图 + 等待网络空闲
         print(f"  [3] 点击 K 线图（等待网络空闲）...", flush=True)
+        before_kline_count = len(chart_responses)
         page.evaluate("""() => {
             const buttons = document.querySelectorAll('button');
             for (const btn of buttons) {
@@ -320,13 +367,17 @@ def scrape_one(page, goods_id, item_name=None):
             const selects = document.querySelectorAll('select');
             for (const sel of selects) {
                 const options = Array.from(sel.options).map(o => ({text: o.text, value: o.value}));
-                if (options.some(o => o.text === '悠悠有品')) {
-                    return {value: options.find(o => o.text === '悠悠有品').value};
+                const target = options.find(o => o.text === '悠悠有品');
+                if (target) {
+                    return {value: target.value, already_selected: sel.value === target.value};
                 }
             }
             return null;
         }""")
-        if select_info:
+        platform_switched = False
+        before_platform_count = len(chart_responses)
+        if select_info and not select_info.get("already_selected"):
+            before_platform_count = len(chart_responses)
             page.evaluate("""(targetValue) => {
                 const selects = document.querySelectorAll('select');
                 for (const sel of selects) {
@@ -340,7 +391,10 @@ def scrape_one(page, goods_id, item_name=None):
                 return false;
             }""", select_info["value"])
             wait_network_idle(page)
+            platform_switched = True
             print(f"      ✓ 切换完成", flush=True)
+        elif select_info:
+            print(f"      ✓ 已是悠悠有品", flush=True)
 
         # 5. 切换日线 + 等待网络空闲
         print(f"  [5] 切换日线（等待网络空闲）...", flush=True)
@@ -355,13 +409,20 @@ def scrape_one(page, goods_id, item_name=None):
         wait_network_idle(page)
         wait_for_new_response(page, chart_responses, before_daily_count, timeout=5)
 
-        daily_candidates = chart_responses[before_daily_count:] if len(chart_responses) > before_daily_count else chart_responses[-1:]
-        for body in reversed(daily_candidates):
-            arr = _safe_parse_chart_list(body)
-            if arr and _infer_kline_period(arr) in ("daily", "unknown"):
-                all_chart_daily.extend(arr)
-                print(f"      初始日线: {len(arr)} 条", flush=True)
-                break
+        daily_consumed_idx = len(chart_responses)
+        daily_start_idx = _resolve_initial_daily_start_idx(
+            daily_consumed_idx,
+            before_kline_count,
+            before_platform_count,
+            before_daily_count,
+            platform_switched,
+        )
+        init_daily, init_batches = _collect_kline_responses(
+            chart_responses[:daily_consumed_idx], daily_start_idx, expected_period="daily"
+        )
+        if init_daily:
+            all_chart_daily.extend(init_daily)
+            print(f"      初始日线: {len(init_daily)} 条（{init_batches} 批）", flush=True)
 
         # 6. 翻页（每次等待网络空闲 + API 新响应）
         print(f"  [6] 翻页（等待网络空闲 + chartAll API 新响应）...", flush=True)
@@ -394,12 +455,13 @@ def scrape_one(page, goods_id, item_name=None):
                 page.wait_for_timeout(2000)
 
                 current_resp_count = len(chart_responses)
-                if current_resp_count > before_resp_count:
-                    for idx in range(before_resp_count, current_resp_count):
+                if current_resp_count > daily_consumed_idx:
+                    for idx in range(daily_consumed_idx, current_resp_count):
                         arr = _safe_parse_chart_list(chart_responses[idx])
-                        if arr:
+                        if arr and _infer_kline_period(arr) in ("daily", "unknown"):
                             all_chart_daily.extend(arr)
                             print(f"      翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_daily)} 条", flush=True)
+                    daily_consumed_idx = current_resp_count
 
                 if len(all_chart_daily) == before_total:
                     no_new_count += 1
@@ -447,16 +509,18 @@ def scrape_one(page, goods_id, item_name=None):
         # 轮询等待 chartAll API 新响应（V10：5s 超时，成功通常 0.5s）
         v10_start = time.time()
         v10_success = wait_for_new_response(page, chart_responses, before_chart_count, timeout=5)
+        h1_consumed_idx = len(chart_responses)
 
         if v10_success:
             page.wait_for_timeout(2000)
-            for body in reversed(chart_responses[before_chart_count:]):
-                arr = _safe_parse_chart_list(body)
-                if arr and _infer_kline_period(arr) != "daily":
-                    all_chart_1h.extend(arr)
-                    h1_switched = True
-                    print(f"      ✓ V10 成功 ({time.time()-v10_start:.1f}s): 1 小时 {len(arr)} 条", flush=True)
-                    break
+            h1_consumed_idx = len(chart_responses)
+            init_1h, h1_batches = _collect_kline_responses(
+                chart_responses[:h1_consumed_idx], before_chart_count, expected_period="1h"
+            )
+            if init_1h:
+                all_chart_1h.extend(init_1h)
+                h1_switched = True
+                print(f"      ✓ V10 成功 ({time.time()-v10_start:.1f}s): 1 小时 {len(init_1h)} 条（{h1_batches} 批）", flush=True)
 
         if not h1_switched and time.monotonic() <= deadline:
             # V9 补救：重新加载页面，先 1h（不翻页）
@@ -520,13 +584,14 @@ def scrape_one(page, goods_id, item_name=None):
                 print(f"      V9 补救也失败", flush=True)
             else:
                 page.wait_for_timeout(2000)
-                for body in reversed(chart_responses[before_chart_count:]):
-                    arr = _safe_parse_chart_list(body)
-                    if arr and _infer_kline_period(arr) != "daily":
-                        all_chart_1h.extend(arr)
-                        h1_switched = True
-                        print(f"      ✓ V9 补救成功: 1 小时 {len(arr)} 条", flush=True)
-                        break
+                h1_consumed_idx = len(chart_responses)
+                init_1h, h1_batches = _collect_kline_responses(
+                    chart_responses[:h1_consumed_idx], before_chart_count, expected_period="1h"
+                )
+                if init_1h:
+                    all_chart_1h.extend(init_1h)
+                    h1_switched = True
+                    print(f"      ✓ V9 补救成功: 1 小时 {len(init_1h)} 条（{h1_batches} 批）", flush=True)
 
         # 7.5. 1h 翻页（G 策略：500ms wheel + networkidle + API计数 + 2000ms）
         if h1_switched:
@@ -559,12 +624,13 @@ def scrape_one(page, goods_id, item_name=None):
                     page.wait_for_timeout(2000)
 
                     current_resp_count = len(chart_responses)
-                    if current_resp_count > before_resp_count:
-                        for idx in range(before_resp_count, current_resp_count):
+                    if current_resp_count > h1_consumed_idx:
+                        for idx in range(h1_consumed_idx, current_resp_count):
                             arr = _safe_parse_chart_list(chart_responses[idx])
                             if arr and _infer_kline_period(arr) != "daily":
                                 all_chart_1h.extend(arr)
                                 print(f"      1h 翻页 {i+1}: +{len(arr)} 条, 总计 {len(all_chart_1h)} 条", flush=True)
+                        h1_consumed_idx = current_resp_count
 
                     if len(all_chart_1h) == before_total:
                         no_new_count += 1
