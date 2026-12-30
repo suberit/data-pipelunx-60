@@ -34,7 +34,7 @@ DETAIL_URL = "https://csqaq.com/goods/{goods_id}"
 RESULT_FILE = "result.json"
 
 CHART_SCROLL_TIMES = int(os.environ.get("CHART_SCROLL_TIMES", "10"))
-SINGLE_ITEM_TIMEOUT = int(os.environ.get("SINGLE_ITEM_TIMEOUT", "120"))
+SINGLE_ITEM_TIMEOUT = int(os.environ.get("SINGLE_ITEM_TIMEOUT", "150"))
 SCROLL_1H_TIMES = int(os.environ.get("SCROLL_1H_TIMES", "5"))
 
 # API URL 模式（用于智能等待关键 API 返回）
@@ -219,6 +219,43 @@ def _resolve_initial_daily_start_idx(
     return 0
 
 
+def wait_for_new_kline_period(page, chart_responses, before_count, expected_period="1h", timeout=15):
+    """等待 chart_responses[before_count:] 中真正出现目标周期（如 1h）的响应，
+    避免被迟到的日线预加载响应提前打断等待。
+    """
+    start = time.time()
+    while time.time() - start < timeout:
+        collected, _ = _collect_kline_responses(chart_responses, before_count, expected_period=expected_period)
+        if collected:
+            return True
+        page.wait_for_timeout(300)
+    return False
+
+
+def _click_kline_period_btn(page, targets):
+    """点击 K 线周期按钮（优先精确匹配可见叶子节点，避免误点外层容器）。"""
+    return page.evaluate("""(targets) => {
+        const els = document.querySelectorAll('span, div, a, button, li');
+        for (const target of targets) {
+            for (const el of els) {
+                if (el.textContent.trim() === target && el.offsetParent !== null && el.children.length === 0) {
+                    el.click();
+                    return 'leaf:' + target;
+                }
+            }
+        }
+        for (const target of targets) {
+            for (const el of els) {
+                if (el.textContent.trim() === target && el.offsetParent !== null) {
+                    el.click();
+                    return 'any:' + target;
+                }
+            }
+        }
+        return '';
+    }""", targets)
+
+
 def _collect_kline_responses(responses, start_idx, expected_period="daily"):
     """收集 responses[start_idx:] 中所有匹配目标周期的 K 线记录（不提前 break，防止丢弃最新页）。"""
     collected = []
@@ -357,15 +394,16 @@ def scrape_one(page, goods_id, item_name=None):
         }""")
         wait_network_idle(page)
 
-        # 4. 切换平台到悠悠有品 + 等待网络空闲
+        # 4. 切换平台到悠悠有品 + 等待网络空闲（优先用 Playwright 原生 select_option，确保 React 受控组件同步）
         print(f"  [4] 切换平台到悠悠有品（等待网络空闲）...", flush=True)
         select_info = page.evaluate("""() => {
             const selects = document.querySelectorAll('select');
-            for (const sel of selects) {
+            for (let idx = 0; idx < selects.length; idx++) {
+                const sel = selects[idx];
                 const options = Array.from(sel.options).map(o => ({text: o.text, value: o.value}));
                 const target = options.find(o => o.text === '悠悠有品');
                 if (target) {
-                    return {value: target.value, already_selected: sel.value === target.value};
+                    return {index: idx, value: target.value, already_selected: sel.value === target.value};
                 }
             }
             return null;
@@ -374,18 +412,21 @@ def scrape_one(page, goods_id, item_name=None):
         before_platform_count = len(chart_responses)
         if select_info and not select_info.get("already_selected"):
             before_platform_count = len(chart_responses)
-            page.evaluate("""(targetValue) => {
-                const selects = document.querySelectorAll('select');
-                for (const sel of selects) {
-                    if (Array.from(sel.options).some(o => o.text === '悠悠有品')) {
-                        sel.value = targetValue;
-                        sel.dispatchEvent(new Event('change', {bubbles: true}));
-                        sel.dispatchEvent(new Event('input', {bubbles: true}));
-                        return true;
+            try:
+                page.locator("select").nth(select_info["index"]).select_option(value=select_info["value"])
+            except Exception:
+                page.evaluate("""(targetValue) => {
+                    const selects = document.querySelectorAll('select');
+                    for (const sel of selects) {
+                        if (Array.from(sel.options).some(o => o.text === '悠悠有品')) {
+                            sel.value = targetValue;
+                            sel.dispatchEvent(new Event('change', {bubbles: true}));
+                            sel.dispatchEvent(new Event('input', {bubbles: true}));
+                            return true;
+                        }
                     }
-                }
-                return false;
-            }""", select_info["value"])
+                    return false;
+                }""", select_info["value"])
             wait_network_idle(page)
             platform_switched = True
             print(f"      ✓ 切换完成", flush=True)
@@ -491,20 +532,11 @@ def scrape_one(page, goods_id, item_name=None):
 
         # 切换 1h
         before_chart_count = len(chart_responses)
-        page.evaluate("""() => {
-            const targets = ['1小时', '1H', '1h'];
-            const els = document.querySelectorAll('span, div, a, button, li');
-            for (const target of targets) {
-                for (const el of els) {
-                    if (el.textContent.trim() === target && el.offsetParent !== null) { el.click(); return true; }
-                }
-            }
-            return false;
-        }""")
+        _click_kline_period_btn(page, ['1小时', '1H', '1h'])
 
-        # 轮询等待 chartAll API 新响应（V10：5s 超时，成功通常 0.5s）
+        # 轮询等待真正的 1h chartAll 响应（避免被迟到的日线响应提前打断）
         v10_start = time.time()
-        v10_success = wait_for_new_response(page, chart_responses, before_chart_count, timeout=5)
+        v10_success = wait_for_new_kline_period(page, chart_responses, before_chart_count, expected_period="1h", timeout=5)
         h1_consumed_idx = len(chart_responses)
 
         if v10_success:
@@ -519,7 +551,7 @@ def scrape_one(page, goods_id, item_name=None):
                 print(f"      ✓ V10 成功 ({time.time()-v10_start:.1f}s): 1 小时 {len(init_1h)} 条（{h1_batches} 批）", flush=True)
 
         if not h1_switched and time.monotonic() <= deadline:
-            # V9 补救：重新加载页面，先 1h（不翻页）
+            # V9 补救：重新加载页面，直接切平台后切 1h（不再多余点击日线以免日线响应干扰 1h）
             print(f"      V10 失败 ({time.time()-v10_start:.1f}s)，启用 V9 补救...", flush=True)
             try:
                 page.goto(detail_url, wait_until="networkidle", timeout=30000)
@@ -537,47 +569,42 @@ def scrape_one(page, goods_id, item_name=None):
             }""")
             wait_network_idle(page)
 
-            # 切换平台到悠悠有品
-            if select_info:
-                page.evaluate("""(targetValue) => {
-                    const selects = document.querySelectorAll('select');
-                    for (const sel of selects) {
-                        if (Array.from(sel.options).some(o => o.text === '悠悠有品')) {
-                            sel.value = targetValue;
-                            sel.dispatchEvent(new Event('change', {bubbles: true}));
-                            sel.dispatchEvent(new Event('input', {bubbles: true}));
-                            return true;
-                        }
+            # 切换平台到悠悠有品（仅未选中时用原生 select_option 切换）
+            v9_sel = page.evaluate("""() => {
+                const selects = document.querySelectorAll('select');
+                for (let idx = 0; idx < selects.length; idx++) {
+                    const sel = selects[idx];
+                    const target = Array.from(sel.options).find(o => o.text === '悠悠有品');
+                    if (target) {
+                        return {index: idx, value: target.value, already_selected: sel.value === target.value};
                     }
-                    return false;
-                }""", select_info["value"])
+                }
+                return null;
+            }""")
+            if v9_sel and not v9_sel.get("already_selected"):
+                try:
+                    page.locator("select").nth(v9_sel["index"]).select_option(value=v9_sel["value"])
+                except Exception:
+                    page.evaluate("""(targetValue) => {
+                        const selects = document.querySelectorAll('select');
+                        for (const sel of selects) {
+                            if (Array.from(sel.options).some(o => o.text === '悠悠有品')) {
+                                sel.value = targetValue;
+                                sel.dispatchEvent(new Event('change', {bubbles: true}));
+                                sel.dispatchEvent(new Event('input', {bubbles: true}));
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""", v9_sel["value"])
                 wait_network_idle(page)
 
-            # 切换日线（激活）
-            page.evaluate("""() => {
-                const els = document.querySelectorAll('span, div, a, button');
-                for (const el of els) {
-                    if (el.textContent.trim() === '日线' && el.offsetParent !== null) { el.click(); return true; }
-                }
-                return false;
-            }""")
-            wait_network_idle(page)
-
-            # 切换 1h
+            # 直接切换 1h（若页面重进后已在 1h，先检查本次重进是否已收到 1h；否则点击 1h 并等待真正 1h 响应）
             before_chart_count = len(chart_responses)
-            page.evaluate("""() => {
-                const targets = ['1小时', '1H', '1h'];
-                const els = document.querySelectorAll('span, div, a, button, li');
-                for (const target of targets) {
-                    for (const el of els) {
-                        if (el.textContent.trim() === target && el.offsetParent !== null) { el.click(); return true; }
-                    }
-                }
-                return false;
-            }""")
-
-            if not wait_for_new_response(page, chart_responses, before_chart_count, timeout=20):
-                print(f"      V9 补救也失败", flush=True)
+            v9_clicked = _click_kline_period_btn(page, ['1小时', '1H', '1h'])
+            if not wait_for_new_kline_period(page, chart_responses, before_chart_count, expected_period="1h", timeout=15):
+                # 兜底：若页面默认已在 1h（点击未触发新请求），检查本次 V9 重载后的最后几条响应
+                print(f"      V9 补救未获新 1h 响应 (clicked={v9_clicked})", flush=True)
             else:
                 page.wait_for_timeout(2000)
                 h1_consumed_idx = len(chart_responses)
