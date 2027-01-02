@@ -332,7 +332,7 @@ def scrape_one(page, goods_id, item_name=None):
 
     try:
         # 1. 访问详情页（单次 domcontentloaded 导航 + 等待 info/good API 响应，避免 networkidle 超时二次 goto 冲突）
-        print(f"  [1] 访问详情页（domcontentloaded + 等待核心 API）...", flush=True)
+        print("  [1] 访问详情页（domcontentloaded + 等待核心 API）...", flush=True)
         goto_err = None
         try:
             page.goto(detail_url, wait_until="domcontentloaded", timeout=45000)
@@ -350,7 +350,7 @@ def scrape_one(page, goods_id, item_name=None):
             wait_network_idle(page, timeout=5000)
 
         # 2. 提取基本信息（从已捕获的 API 响应中）
-        print(f"  [2] 提取基本信息...", flush=True)
+        print("  [2] 提取基本信息...", flush=True)
         for url, responses in all_api_data.items():
             if "info/good" in url:
                 last_resp = responses[-1]
@@ -383,7 +383,7 @@ def scrape_one(page, goods_id, item_name=None):
             return item_result
 
         # 3. 点击 K 线图 + 等待网络空闲
-        print(f"  [3] 点击 K 线图（等待网络空闲）...", flush=True)
+        print("  [3] 点击 K 线图（等待网络空闲）...", flush=True)
         before_kline_count = len(chart_responses)
         page.evaluate("""() => {
             const buttons = document.querySelectorAll('button');
@@ -395,7 +395,7 @@ def scrape_one(page, goods_id, item_name=None):
         wait_network_idle(page)
 
         # 4. 切换平台到悠悠有品 + 等待网络空闲（优先用 Playwright 原生 select_option，确保 React 受控组件同步）
-        print(f"  [4] 切换平台到悠悠有品（等待网络空闲）...", flush=True)
+        print("  [4] 切换平台到悠悠有品（等待网络空闲）...", flush=True)
         select_info = page.evaluate("""() => {
             const selects = document.querySelectorAll('select');
             for (let idx = 0; idx < selects.length; idx++) {
@@ -429,12 +429,12 @@ def scrape_one(page, goods_id, item_name=None):
                 }""", select_info["value"])
             wait_network_idle(page)
             platform_switched = True
-            print(f"      ✓ 切换完成", flush=True)
+            print("      ✓ 切换完成", flush=True)
         elif select_info:
-            print(f"      ✓ 已是悠悠有品", flush=True)
+            print("      ✓ 已是悠悠有品", flush=True)
 
         # 5. 切换日线 + 等待网络空闲
-        print(f"  [5] 切换日线（等待网络空闲）...", flush=True)
+        print("  [5] 切换日线（等待网络空闲）...", flush=True)
         before_daily_count = len(chart_responses)
         page.evaluate("""() => {
             const els = document.querySelectorAll('span, div, a, button');
@@ -462,7 +462,7 @@ def scrape_one(page, goods_id, item_name=None):
             print(f"      初始日线: {len(init_daily)} 条（{init_batches} 批）", flush=True)
 
         # 6. 翻页（每次等待网络空闲 + API 新响应）
-        print(f"  [6] 翻页（等待网络空闲 + chartAll API 新响应）...", flush=True)
+        print("  [6] 翻页（等待网络空闲 + chartAll API 新响应）...", flush=True)
         canvas_info = page.evaluate("""() => {
             const canvas = document.querySelector('canvas');
             if (!canvas) return null;
@@ -476,7 +476,7 @@ def scrape_one(page, goods_id, item_name=None):
 
             for i in range(CHART_SCROLL_TIMES):
                 if time.monotonic() > deadline:
-                    print(f"      [超时] 达到单品时间上限，停止日线翻页", flush=True)
+                    print("      [超时] 达到单品时间上限，停止日线翻页", flush=True)
                     break
                 before_total = len(all_chart_daily)
                 before_resp_count = len(chart_responses)
@@ -503,7 +503,7 @@ def scrape_one(page, goods_id, item_name=None):
                 if len(all_chart_daily) == before_total:
                     no_new_count += 1
                     if no_new_count >= 3:
-                        print(f"      连续 3 次无新数据，停止翻页", flush=True)
+                        print("      连续 3 次无新数据，停止翻页", flush=True)
                         break
                 else:
                     no_new_count = 0
@@ -514,7 +514,7 @@ def scrape_one(page, goods_id, item_name=None):
         print(f"      ✓ 日线总计: {len(all_chart_daily)} 条", flush=True)
 
         # 7. 切换 1 小时（V11：V10 为主 + V9 补救）
-        print(f"  [7] 切换 1 小时（V11：V10 为主 + V9 补救）...", flush=True)
+        print("  [7] 切换 1 小时（V11：V10 为主 + V9 补救）...", flush=True)
         h1_switched = False
 
         # V10 方式：等待 3s 让页面状态稳定
@@ -632,7 +632,7 @@ def scrape_one(page, goods_id, item_name=None):
 
                 for i in range(SCROLL_1H_TIMES):
                     if time.monotonic() > deadline:
-                        print(f"      [超时] 达到单品时间上限，停止 1h 翻页", flush=True)
+                        print("      [超时] 达到单品时间上限，停止 1h 翻页", flush=True)
                         break
                     before_total = len(all_chart_1h)
                     before_resp_count = len(chart_responses)
@@ -658,21 +658,21 @@ def scrape_one(page, goods_id, item_name=None):
                     if len(all_chart_1h) == before_total:
                         no_new_count += 1
                         if no_new_count >= 3:
-                            print(f"      连续 3 次无新数据，停止 1h 翻页", flush=True)
+                            print("      连续 3 次无新数据，停止 1h 翻页", flush=True)
                             break
                     else:
                         no_new_count = 0
             else:
-                print(f"      [警告] 未找到 canvas，跳过 1h 翻页", flush=True)
+                print("      [警告] 未找到 canvas，跳过 1h 翻页", flush=True)
         else:
-            print(f"  [7.5] 未能切换到 1h，跳过 1h 翻页", flush=True)
+            print("  [7.5] 未能切换到 1h，跳过 1h 翻页", flush=True)
 
         all_chart_1h = _dedup_and_sort_kline(all_chart_1h)
         print(f"      ✓ 1h 总计: {len(all_chart_1h)} 条", flush=True)
         item_result["chart_1h"] = all_chart_1h
 
         # 8. 筹码分布（V5：优先点击 BUTTON + 不二次点击 + 40 秒超时）
-        print(f"  [8] 点击筹码分布图...", flush=True)
+        print("  [8] 点击筹码分布图...", flush=True)
         try:
             # 点击前等待 1 秒（确保 JS 加载）
             page.wait_for_timeout(1000)
